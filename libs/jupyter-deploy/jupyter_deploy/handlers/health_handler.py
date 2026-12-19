@@ -1,18 +1,21 @@
 from jupyter_deploy.engine.supervised_execution import DisplayManager
 from jupyter_deploy.enum import StatusCategory
-from jupyter_deploy.exceptions import CommandNotImplementedError, ImageNotProvisionedError
+from jupyter_deploy.exceptions import CommandNotImplementedError, ImageNotProvisionedError, JupyterDeployError
 from jupyter_deploy.handlers.base_project_handler import BaseProjectHandler
 from jupyter_deploy.handlers.payloads import (
     ConnectionResult,
     HealthLayer,
     HealthLayerResult,
     ImageVulnerability,
+    ResolvedVolume,
     not_built_reason,
 )
 from jupyter_deploy.handlers.project.open_handler import OpenHandler
 from jupyter_deploy.handlers.resource.cluster_handler import ClusterHandler
 from jupyter_deploy.handlers.resource.component_handler import ComponentHandler
 from jupyter_deploy.handlers.resource.image_handler import ImageHandler
+from jupyter_deploy.handlers.resource.volume_handler import VolumeHandler, volume_status_category
+from jupyter_deploy.manifest import VOLUME_STATUS_COMMAND
 
 # A CRITICAL/HIGH CVE counts toward the health badge when its EPSS probability meets this
 # threshold, or when EPSS is unavailable (e.g. basic registry scanning, which cannot filter).
@@ -26,6 +29,7 @@ class HealthHandler(BaseProjectHandler):
     _component_handler: ComponentHandler | None
     _image_handler: ImageHandler | None
     _open_handler: OpenHandler | None
+    _volume_handler: VolumeHandler | None
 
     def __init__(self, display_manager: DisplayManager) -> None:
         super().__init__(display_manager=display_manager)
@@ -56,6 +60,12 @@ class HealthHandler(BaseProjectHandler):
         else:
             self._image_handler = None
 
+        # Volumes are checked only when the template reports their live state.
+        if self.project_manifest.volumes and self.project_manifest.has_command(VOLUME_STATUS_COMMAND):
+            self._volume_handler = VolumeHandler(display_manager=display_manager)
+        else:
+            self._volume_handler = None
+
         if any(v.name == "open_url" for v in (self.project_manifest.values or [])):
             self._open_handler = OpenHandler()
         else:
@@ -66,6 +76,7 @@ class HealthHandler(BaseProjectHandler):
         results: list[HealthLayerResult] = []
         results.append(self._check_cluster())
         results.append(self._check_load_balancer())
+        results.extend(self._check_storage())
         results.extend(self._check_components())
         results.extend(self._check_images())
         connection = self._check_connection()
@@ -81,6 +92,8 @@ class HealthHandler(BaseProjectHandler):
             return self._check_components()
         elif layer == HealthLayer.IMAGES:
             return self._check_images()
+        elif layer == HealthLayer.STORAGE:
+            return self._check_storage()
         valid = ", ".join(h.value for h in HealthLayer)
         raise ValueError(f"Unknown health layer: '{layer}'. Valid layers: {valid}")
 
@@ -226,6 +239,71 @@ class HealthHandler(BaseProjectHandler):
         if not critical and not high:
             return ""
         return f"{critical} critical, {high} high"
+
+    def _check_storage(self) -> list[HealthLayerResult]:
+        if not self._volume_handler:
+            return [
+                HealthLayerResult(
+                    layer=HealthLayer.STORAGE,
+                    name="",
+                    status_category=StatusCategory.HEALTHY,
+                    status_text="",
+                    detail="",
+                    skipped=True,
+                )
+            ]
+
+        # Reported as a degraded row so that a failed volume check leaves the other layers' rows intact.
+        try:
+            statuses = self._volume_handler.get_all_status()
+        except JupyterDeployError as exc:
+            return [
+                HealthLayerResult(
+                    layer=HealthLayer.STORAGE,
+                    name="",
+                    status_category=StatusCategory.DEGRADED,
+                    status_text="error",
+                    detail=str(exc),
+                )
+            ]
+
+        if not statuses:
+            return [
+                HealthLayerResult(
+                    layer=HealthLayer.STORAGE,
+                    name="",
+                    status_category=StatusCategory.HEALTHY,
+                    status_text="",
+                    detail="no storage",
+                    skipped=True,
+                )
+            ]
+
+        # One row per file system or bucket, listing the volumes it holds. A volume the template gives no
+        # display name is a store of its own (an EBS volume), shown by its name.
+        stores: dict[tuple[str, str], list[tuple[ResolvedVolume, str]]] = {}
+        for volume, state in statuses:
+            key = (
+                (volume.volume_class, volume.volume_id)
+                if volume.display_name
+                else ("", volume.name or volume.volume_id)
+            )
+            stores.setdefault(key, []).append((volume, state))
+
+        rows: list[HealthLayerResult] = []
+        for members in stores.values():
+            volume, state = members[0]
+            rows.append(
+                HealthLayerResult(
+                    layer=HealthLayer.STORAGE,
+                    name=volume.display_name or volume.name or volume.volume_id,
+                    status_category=volume_status_category(state),
+                    status_text=state,
+                    detail=volume.detail or volume.volume_class,
+                    sub_component=", ".join(v.name for v, _ in members) if volume.display_name else "",
+                )
+            )
+        return rows
 
     def _check_load_balancer(self) -> HealthLayerResult:
         if not self._cluster_handler or not self.project_manifest.has_command("cluster.loadbalancer.health"):

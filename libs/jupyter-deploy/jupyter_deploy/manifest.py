@@ -416,6 +416,8 @@ class JupyterDeployStaticVolumeV1(BaseModel):
     mount_point: str = Field(alias="mount-point", default="")
     volume_id_value: str = Field(alias="volume-id-value")
     backups_map: str = Field(alias="backups-map", default="")
+    # Opts the volume into `jd volume backup` without a restore path. A `backups-map` implies it.
+    backup: bool = False
 
 
 class JupyterDeployDynamicVolumeV1(BaseModel):
@@ -428,9 +430,9 @@ class JupyterDeployDynamicVolumeV1(BaseModel):
     extension point if a template ever needs the key to differ from the display name -- which is why no
     backup-key field exists.
 
-    Omitting `backups-map` declares that this kind of volume has no backup mechanism (a network file
-    system backed up by a separate service, say), which is distinct from an individual volume having no
-    identity because the template only references it.
+    Omitting `backups-map` declares that this kind of volume cannot be restored by `jd config
+    --restore-volumes`, which is distinct from an individual volume having no identity because the
+    template only references it. `backup: true` still lets `jd volume backup` take backups of it.
 
     `state-command` names the command that reads live provider state, and `type` says which kind of
     storage this group is. Kinds answer to different APIs, but that branch belongs to the command (which
@@ -446,7 +448,14 @@ class JupyterDeployDynamicVolumeV1(BaseModel):
     mount_point_path: str = Field(alias="mount-point-path", default="")
     volume_id_path: str = Field(alias="volume-id-path")
     description_path: str = Field(alias="description-path", default="")
+    # How `jd health` shows the file system or bucket holding each volume, like its cluster row: a display
+    # name (`AWS FSx`) and a detail (`Lustre file system`). With a display name, health shows one row per
+    # store, listing its volumes; without, one row per volume, by name and `type`.
+    display_name_path: str = Field(alias="display-name-path", default="")
+    detail_path: str = Field(alias="detail-path", default="")
     backups_map: str = Field(alias="backups-map", default="")
+    # Opts the group into `jd volume backup` without a restore path. A `backups-map` implies it.
+    backup: bool = False
 
 
 class JupyterDeployVolumesV1(BaseModel):

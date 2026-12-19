@@ -14,6 +14,7 @@ Set JD_E2E_STORAGE_TYPES (e.g. "fsx") to run a subset of the series, without the
 """
 
 import contextlib
+import json
 import os
 from collections.abc import Generator
 from typing import Any
@@ -61,6 +62,7 @@ from .shared_posix_storage import (
     ALL_STORAGE_WORKSPACES,
     BUCKET_SYNC_TIMEOUT_S,
     CLAIMS_GONE_TIMEOUT_S,
+    FSX,
     PRIVATE_FILE,
     PRIVATE_WORKSPACES,
     SHARED_WORKSPACES,
@@ -720,6 +722,71 @@ class TestSharedStorage:
             assert text == "secret-alice"
 
         each_series(storages, series)
+
+    @pytest.mark.order(ORDER_SHARED_STORAGE + 7)
+    def test_jd_volume_lists_and_checks_every_file_system(
+        self, e2e_deployment: EndToEndDeployment, storages: list[PosixStorageType]
+    ) -> None:
+        """Each declared volume is a volume of the deployment, on its type's file system, healthy in `jd health`."""
+        listed = json.loads(e2e_deployment.cli.run_command(["jupyter-deploy", "volume", "list", "--json"]).stdout)
+        by_name = {v["name"]: v for v in listed}
+        rows = json.loads(e2e_deployment.cli.run_command(["jupyter-deploy", "health", "--storage", "--json"]).stdout)[
+            "layers"
+        ]
+        health = {r["sub_component"]: r for r in rows}
+        for storage in storages:
+            file_system_id = e2e_deployment.cli.get_str_output(storage.file_system_output)
+            for volume in STORAGE_VOLUMES:
+                claim = f"{storage.name}-{volume['name']}"
+                assert by_name.get(claim, {}).get("volume_class") == storage.name, listed
+                shown = json.loads(
+                    e2e_deployment.cli.run_command(
+                        ["jupyter-deploy", "volume", "show", "--name", claim, "--json"]
+                    ).stdout
+                )
+                assert shown["volume_id"] == file_system_id, shown
+            mounts = ", ".join(sorted(f"{storage.name}-{v['name']}" for v in STORAGE_VOLUMES))
+            assert health.get(mounts, {}).get("status_category") == "healthy", rows
+
+    @pytest.mark.order(ORDER_SHARED_STORAGE + 7)
+    def test_fsx_backup_supersedes_the_previous_one(
+        self, e2e_deployment: EndToEndDeployment, storages: list[PosixStorageType]
+    ) -> None:
+        """`jd volume backup` backs FSx up while workspaces use it, and deletes the backup it supersedes."""
+        if FSX not in storages:
+            pytest.skip("the FSx series does not run")
+        # A backup of one FSx volume covers the whole file system.
+        volume = f"{FSX.name}-{STORAGE_VOLUMES[0]['name']}"
+        fsx = boto3.client("fsx", region_name=e2e_deployment.cli.get_str_output("region"))
+        deployment_id = e2e_deployment.cli.get_str_output("deployment_id")
+
+        def backups() -> dict[str, str]:
+            """This deployment's `jd volume backup` backups of FSx, by id, with their lifecycle."""
+            found: dict[str, str] = {}
+            for page in fsx.get_paginator("describe_backups").paginate(
+                Filters=[{"Name": "backup-type", "Values": ["USER_INITIATED"]}]
+            ):
+                for b in page["Backups"]:
+                    tags = {t["Key"]: t["Value"] for t in b.get("Tags", [])}
+                    if tags.get("DeploymentId") == deployment_id and tags.get("VolumeName") == volume:
+                        found[b["BackupId"]] = b["Lifecycle"]
+            return found
+
+        try:
+            e2e_deployment.cli.run_command(["jupyter-deploy", "volume", "backup", "--name", volume])
+            (first,) = backups()
+            e2e_deployment.cli.run_command(["jupyter-deploy", "volume", "backup", "--name", volume])
+            live = {i: state for i, state in backups().items() if state != "DELETED"}
+            assert first not in live and len(live) == 1, live
+
+            shown = json.loads(
+                e2e_deployment.cli.run_command(["jupyter-deploy", "volume", "show", "--name", volume, "--json"]).stdout
+            )
+            assert shown["backup_id"] in live and shown["backup_state"] == "completed", shown
+        finally:
+            for backup_id, state in backups().items():
+                if state == "AVAILABLE":
+                    fsx.delete_backup(BackupId=backup_id)
 
     @pytest.mark.order(ORDER_SHARED_STORAGE + 8)
     def test_disable_is_refused_while_workspaces_mount_the_storage(

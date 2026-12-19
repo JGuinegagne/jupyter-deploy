@@ -10,6 +10,7 @@ class HealthLayer(str, Enum):
 
     CLUSTER = "cluster"
     LOAD_BALANCER = "load-balancer"
+    STORAGE = "storage"
     COMPONENTS = "components"
     IMAGES = "images"
 
@@ -242,15 +243,26 @@ class ResolvedVolume:
     # for something else entirely -- the tier WITHIN a class (`gp3`, `generalPurpose`) -- and the two sat
     # under the same name in two payloads before this.
     volume_class: str = ""
+    # Set by `backup: true` in the manifest: `jd volume backup` may back it up, though nothing restores it.
+    backup: bool = False
+    # How `jd health` shows the file system or bucket holding the volume (`AWS FSx`, `Lustre file
+    # system`), from the template inventory.
+    display_name: str = ""
+    detail: str = ""
 
     @property
     def backup_eligible(self) -> bool:
-        """True when this volume both has an identity and declares where its backups are recorded.
+        """True when `jd volume backup` may back this volume up.
 
         Two independent reasons a volume may not be: it is only *referenced* by the template (no
         identity, never recreated, so nothing to restore into), or its kind has no backup mechanism
-        (no backups-map declared).
+        (neither `backup: true` nor a backups-map declared).
         """
+        return bool(self.name) and (self.backup or bool(self.backups_map))
+
+    @property
+    def restore_eligible(self) -> bool:
+        """True when `jd config --restore-volumes` restores this volume: it declares a backups-map."""
         return bool(self.name) and bool(self.backups_map)
 
 

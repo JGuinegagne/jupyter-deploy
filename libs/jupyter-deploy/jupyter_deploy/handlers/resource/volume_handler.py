@@ -8,7 +8,7 @@ from jupyter_deploy.engine.enum import EngineType
 from jupyter_deploy.engine.outdefs import StrTemplateOutputDefinition
 from jupyter_deploy.engine.supervised_execution import DisplayManager
 from jupyter_deploy.engine.terraform import tf_outputs, tf_variables
-from jupyter_deploy.enum import ValueSource
+from jupyter_deploy.enum import StatusCategory, ValueSource
 from jupyter_deploy.exceptions import (
     BackupsNotReadyError,
     ConfigurationError,
@@ -33,6 +33,20 @@ from jupyter_deploy.provider.resolved_clidefs import ResolvedCliParameter, StrRe
 # The one EBS snapshot state a volume can be created from. `pending` and `error` are the states that
 # make an unusable snapshot look like the newest backup.
 _BACKUP_STATE_COMPLETED = "completed"
+
+# Provider-neutral volume states, as the runners report them, by health category. Any other state
+# (`error`, `failed`, `misconfigured`, `missing`, ...) is degraded, and so is a volume with no state.
+_HEALTHY_VOLUME_STATES = frozenset({"available", "attached", "detached"})
+_IN_PROGRESS_VOLUME_STATES = frozenset({"creating", "updating", "pending", "optimizing", "deleting"})
+
+
+def volume_status_category(state: str) -> StatusCategory:
+    """Health category of a volume state."""
+    if state in _HEALTHY_VOLUME_STATES:
+        return StatusCategory.HEALTHY
+    if state in _IN_PROGRESS_VOLUME_STATES:
+        return StatusCategory.IN_PROGRESS
+    return StatusCategory.DEGRADED
 
 
 class VolumeHandler(BaseProjectHandler):
@@ -125,6 +139,7 @@ class VolumeHandler(BaseProjectHandler):
             description=declared.description,
             backups_map=declared.backups_map,
             volume_class=declared.type,
+            backup=declared.backup,
         )
 
     def _resolve_dynamic(self, declared: JupyterDeployDynamicVolumeV1) -> list[ResolvedVolume]:
@@ -143,6 +158,9 @@ class VolumeHandler(BaseProjectHandler):
                 description=path_or_empty(entry, declared.description_path),
                 backups_map=declared.backups_map,
                 volume_class=declared.type,
+                backup=declared.backup,
+                display_name=path_or_empty(entry, declared.display_name_path),
+                detail=path_or_empty(entry, declared.detail_path),
             )
             for entry in entries
             if isinstance(entry, dict)
@@ -184,7 +202,10 @@ class VolumeHandler(BaseProjectHandler):
         return name or self.default_volume_name()
 
     def _find(self, name: str) -> ResolvedVolume:
-        """Return the volume `name` identifies, by identity or by provider id.
+        """Return the volume `name` identifies: the name `jd volume list` shows for it.
+
+        That is its identity, or its provider id when it has none. Never the provider id of a named volume:
+        several volumes may live on one file system or bucket, so the id would not say which one.
 
         Raises:
             VolumeNotFoundError: If nothing this deployment mounts answers to that name. Carries the
@@ -192,7 +213,7 @@ class VolumeHandler(BaseProjectHandler):
         """
         inventory = self._inventory()
         for volume in inventory:
-            if name in (volume.name, volume.volume_id):
+            if name == (volume.name or volume.volume_id):
                 return volume
         raise VolumeNotFoundError(name, [v.name or v.volume_id for v in inventory])
 
@@ -230,7 +251,10 @@ class VolumeHandler(BaseProjectHandler):
 
         by_class: dict[str, list[str]] = {}
         for volume in volumes:
-            by_class.setdefault(volume.volume_class, []).append(volume.volume_id)
+            # Several volumes may live on one file system or bucket: ask for each store once.
+            ids = by_class.setdefault(volume.volume_class, [])
+            if volume.volume_id not in ids:
+                ids.append(volume.volume_id)
 
         live: dict[str, dict[str, Any]] = {}
         for volume_class, volume_ids in by_class.items():
@@ -351,6 +375,15 @@ class VolumeHandler(BaseProjectHandler):
         live = self._live_state([volume], VOLUME_STATUS_COMMAND).get(volume.volume_id, {})
         return str(live.get("state") or "unknown")
 
+    def get_all_status(self) -> list[tuple[ResolvedVolume, str]]:
+        """Return every volume with its live state, with one state call per class.
+
+        A volume the provider no longer reports is `unknown`.
+        """
+        inventory = self._inventory()
+        live = self._live_state(inventory, VOLUME_STATUS_COMMAND)
+        return [(v, str(live.get(v.volume_id, {}).get("state") or "unknown")) for v in inventory]
+
     def backup_volume(self, name: str | None = None) -> VolumeBackupResult:
         """Back up one volume, then delete the backup it supersedes.
 
@@ -374,7 +407,7 @@ class VolumeHandler(BaseProjectHandler):
                 volume_class=volume.volume_class,
                 hint="Back it up by the same means you created it with.",
             )
-        if not volume.backups_map:
+        if not volume.backup_eligible:
             kind = f"'{volume.volume_class}'" if volume.volume_class else "this class of"
             raise VolumeNotBackupableError(
                 name,
@@ -504,10 +537,10 @@ class VolumeHandler(BaseProjectHandler):
             InvalidManifestError: If the eligible volumes declare more than one backups-map. A template
                 defect, not a user error: nothing the caller does changes it.
         """
-        eligible = [v for v in self._inventory() if v.backup_eligible]
+        eligible = [v for v in self._inventory() if v.restore_eligible]
         if not eligible:
             raise BackupsNotReadyError(
-                "this deployment creates no storage volumes, so there is nothing to restore",
+                "this deployment creates no storage volumes it can restore, so there is nothing to restore",
                 hint="Run 'jd volume list' to see what this deployment mounts.",
             )
 

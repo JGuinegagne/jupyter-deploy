@@ -2,7 +2,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from jupyter_deploy.enum import StatusCategory
-from jupyter_deploy.exceptions import ImageNotProvisionedError
+from jupyter_deploy.exceptions import ConfigurationError, ImageNotProvisionedError
 from jupyter_deploy.handlers.health_handler import HealthHandler
 from jupyter_deploy.handlers.payloads import (
     ComponentStatus,
@@ -11,6 +11,7 @@ from jupyter_deploy.handlers.payloads import (
     ImageStatusResult,
     ImageVulnerabilitiesResult,
     ImageVulnerability,
+    ResolvedVolume,
 )
 from jupyter_deploy.handlers.project.open_handler import OpenHealthResult
 
@@ -36,6 +37,7 @@ def _make_handler(
     handler._component_handler = mock_component_handler if has_components else None  # type: ignore[assignment]
     handler._image_handler = mock_image_handler if has_images else None  # type: ignore[assignment]
     handler._open_handler = mock_open_handler if has_open else None  # type: ignore[assignment]
+    handler._volume_handler = None
     mock_manifest.has_command.side_effect = lambda cmd: cmd == "cluster.loadbalancer.health" and has_lb
     mock_manifest.health = None
 
@@ -393,6 +395,81 @@ class TestHealthHandlerCheckConnection(unittest.TestCase):
         self.assertEqual(result.status_category, StatusCategory.HEALTHY)
 
 
+class TestHealthHandlerCheckStorage(unittest.TestCase):
+    def test_volumes_skipped_when_no_handler(self) -> None:
+        handler, _, _, _, _ = _make_handler()
+
+        results = handler.check_layer(HealthLayer.STORAGE)
+
+        self.assertEqual(len(results), 1)
+        self.assertTrue(results[0].skipped)
+
+    def test_one_row_per_store_listing_its_volumes(self) -> None:
+        handler, _, _, _, _ = _make_handler()
+        volume_handler: Mock = Mock()
+
+        def fsx(name: str) -> ResolvedVolume:
+            return ResolvedVolume(
+                name, "fs-1", "", "", "", volume_class="fsx", display_name="AWS FSx", detail="Lustre file system"
+            )
+
+        def s3(name: str, bucket: str) -> ResolvedVolume:
+            return ResolvedVolume(
+                name, bucket, "", "", "", volume_class="s3", display_name="S3 Bucket", detail="read-only"
+            )
+
+        volume_handler.get_all_status.return_value = [
+            (fsx("fsx-home"), "available"),
+            (fsx("fsx-team"), "available"),
+            (ResolvedVolume("home", "vol-1", "", "", "", volume_class="ebs"), "attached"),
+            (s3("s3own-models", "bkt-a"), "available"),
+            (s3("s3own-datasets", "bkt-a"), "available"),
+            (s3("s3ext-raw", "bkt-b"), "missing"),
+        ]
+
+        with patch.object(handler, "_volume_handler", volume_handler):
+            results = handler.check_layer(HealthLayer.STORAGE)
+
+        self.assertEqual(
+            [(r.name, r.detail, r.sub_component) for r in results],
+            [
+                ("AWS FSx", "Lustre file system", "fsx-home, fsx-team"),
+                ("home", "ebs", ""),
+                ("S3 Bucket", "read-only", "s3own-models, s3own-datasets"),
+                ("S3 Bucket", "read-only", "s3ext-raw"),
+            ],
+        )
+        self.assertEqual(
+            [r.status_category for r in results],
+            [StatusCategory.HEALTHY, StatusCategory.HEALTHY, StatusCategory.HEALTHY, StatusCategory.DEGRADED],
+        )
+        self.assertTrue(all(r.layer == HealthLayer.STORAGE for r in results))
+
+    def test_a_deployment_with_no_volumes_gets_one_skipped_row(self) -> None:
+        handler, _, _, _, _ = _make_handler()
+        volume_handler: Mock = Mock()
+        volume_handler.get_all_status.return_value = []
+
+        with patch.object(handler, "_volume_handler", volume_handler):
+            results = handler.check_layer(HealthLayer.STORAGE)
+
+        self.assertEqual(len(results), 1)
+        self.assertTrue(results[0].skipped)
+        self.assertEqual(results[0].detail, "no storage")
+
+    def test_a_failed_volume_check_is_one_degraded_row(self) -> None:
+        handler, _, _, _, _ = _make_handler()
+        volume_handler: Mock = Mock()
+        volume_handler.get_all_status.side_effect = ConfigurationError("output has no value yet")
+
+        with patch.object(handler, "_volume_handler", volume_handler):
+            results = handler.check_layer(HealthLayer.STORAGE)
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].status_category, StatusCategory.DEGRADED)
+        self.assertIn("output has no value yet", results[0].detail)
+
+
 class TestHealthHandlerCheckLayer(unittest.TestCase):
     def test_check_layer_raises_on_unknown(self) -> None:
         handler, _, _, _, _ = _make_handler()
@@ -422,3 +499,37 @@ class TestHealthHandlerCheckLayer(unittest.TestCase):
 
         self.assertIsInstance(results, list)
         self.assertEqual(len(results), 1)
+
+
+class TestHealthHandlerCheckAll(unittest.TestCase):
+    def test_storage_follows_the_load_balancer(self) -> None:
+        handler, _, _, _, _ = _make_handler()
+
+        def row(layer: HealthLayer) -> HealthLayerResult:
+            return HealthLayerResult(
+                layer=layer, name="", status_category=StatusCategory.HEALTHY, status_text="", detail=""
+            )
+
+        connection: Mock = Mock()
+        with (
+            patch.object(handler, "_check_cluster", Mock(return_value=row(HealthLayer.CLUSTER))),
+            patch.object(handler, "_check_load_balancer", Mock(return_value=row(HealthLayer.LOAD_BALANCER))),
+            patch.object(handler, "_check_storage", Mock(return_value=[row(HealthLayer.STORAGE)])),
+            patch.object(handler, "_check_components", Mock(return_value=[row(HealthLayer.COMPONENTS)])),
+            patch.object(handler, "_check_images", Mock(return_value=[row(HealthLayer.IMAGES)])),
+            patch.object(handler, "_check_connection", Mock(return_value=connection)),
+        ):
+            results, conn = handler.check_all()
+
+        self.assertEqual([r.layer for r in results], list(HealthLayer))
+        self.assertEqual(
+            [r.layer for r in results],
+            [
+                HealthLayer.CLUSTER,
+                HealthLayer.LOAD_BALANCER,
+                HealthLayer.STORAGE,
+                HealthLayer.COMPONENTS,
+                HealthLayer.IMAGES,
+            ],
+        )
+        self.assertIs(conn, connection)
